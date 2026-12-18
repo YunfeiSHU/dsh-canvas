@@ -6,6 +6,7 @@ import {
 import { z } from "zod";
 import { escHtml, renderRichMarkdown } from "./markdown";
 import { icon, type IconName } from "./icons";
+import { FlowCanvasEngine, type FlowSession } from "./flow-canvas";
 
 type ConfigOptionValue = {
   value: string;
@@ -167,24 +168,6 @@ type Snapshot = {
   stderrLogs?: Array<{ ts: string; text: string }>;
 };
 
-type FlowNode = {
-  id: string;
-  kind: "session" | "prompt" | "thought" | "tool" | "permission" | "message";
-  title: string;
-  subtitle: string;
-  status: string;
-  detail: string;
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-};
-
-type FlowEdge = {
-  from: string;
-  to: string;
-};
-
 const app = new App(
   { name: "DS Harness Canvas", version: "0.3.0" },
   {},
@@ -217,19 +200,7 @@ let pendingSwitchSessionId: string | null = null;
 let pointerDownInSidebar = false;
 let deferredRenderAfterPointer = false;
 
-// Canvas view camera & selection
-let camX = 36;
-let camY = 36;
-let camZoom = 1;
-let isDragging = false;
-let dragStartX = 0;
-let dragStartY = 0;
-let dragOriginX = 0;
-let dragOriginY = 0;
-let flowNodes: FlowNode[] = [];
-let flowEdges: FlowEdge[] = [];
-let selectedNodeId: string | null = null;
-let canvasRafId: number | null = null;
+let flowEngine: FlowCanvasEngine | null = null;
 
 function showToast(msg: string) {
   toastText = msg;
@@ -1089,335 +1060,74 @@ function renderStreamView(session: SessionDetail | null): string {
   `;
 }
 
-function buildFlowGraph(session: SessionDetail | null) {
-  flowNodes = [];
-  flowEdges = [];
-  if (!session) return;
-
-  const rootId = "session-root";
-  flowNodes.push({
-    id: rootId,
-    kind: "session",
-    title: session.title || `Session ${session.sessionId.slice(0, 8)}`,
-    subtitle: session.cwd,
-    status: session.status,
-    detail: `Session ID: ${session.sessionId}\nCWD: ${session.cwd}\nStatus: ${session.status}\nTurns: ${session.turns.length}`,
-    x: 24,
-    y: 24,
-    w: 230,
-    h: 64,
-  });
-
-  let prevTurnAnchor = rootId;
-  let yCursor = 122;
-
-  for (let i = 0; i < session.turns.length; i++) {
-    const turn = session.turns[i];
-    const promptId = `prompt-${turn.id}`;
-    flowNodes.push({
-      id: promptId,
-      kind: "prompt",
-      title: `Turn #${i + 1}`,
-      subtitle: turn.promptText.slice(0, 42) || "(empty)",
-      status: turn.endedAt ? "completed" : "in_progress",
-      detail: turn.promptText,
-      x: 24,
-      y: yCursor,
-      w: 230,
-      h: 64,
+function getFlowEngine(): FlowCanvasEngine {
+  if (!flowEngine) {
+    flowEngine = new FlowCanvasEngine({
+      getSession: () => state?.activeSession || null,
+      onOpenFile: (uri) => {
+        void openLocalFileUri(uri);
+      },
+      onLocateTurn: (turnIndex, turnId) => {
+        locateTurnInStream(turnIndex, turnId);
+      },
+      onToast: (message) => showToast(message),
     });
-    flowEdges.push({ from: prevTurnAnchor, to: promptId });
+  }
+  return flowEngine;
+}
 
-    let prevStepId = promptId;
-    let xCursor = 295;
-
-    for (let j = 0; j < turn.blocks.length; j++) {
-      const b = turn.blocks[j];
-      if (b.type === "thought") {
-        const nid = `thought-${turn.id}-${j}`;
-        flowNodes.push({
-          id: nid,
-          kind: "thought",
-          title: "思考",
-          subtitle: `${b.text.length} 字`,
-          status: turn.endedAt ? "completed" : "in_progress",
-          detail: b.text,
-          x: xCursor,
-          y: yCursor,
-          w: 180,
-          h: 64,
-        });
-        flowEdges.push({ from: prevStepId, to: nid });
-        prevStepId = nid;
-        xCursor += 215;
-      } else if (b.type === "tool_call") {
-        const nid = `tool-${b.toolCallId}`;
-        flowNodes.push({
-          id: nid,
-          kind: "tool",
-          title: b.title || "工具调用",
-          subtitle: `${toolKindLabel(b.kind)} · ${b.status}`,
-          status: b.status,
-          detail: JSON.stringify(
-            {
-              toolCallId: b.toolCallId,
-              kind: b.kind,
-              status: b.status,
-              rawInput: b.rawInput,
-              contentText: b.contentText,
-              rawOutput: b.rawOutput,
-            },
-            null,
-            2
-          ),
-          x: xCursor,
-          y: yCursor,
-          w: 210,
-          h: 64,
-        });
-        flowEdges.push({ from: prevStepId, to: nid });
-        prevStepId = nid;
-        xCursor += 245;
-      } else if (b.type === "permission") {
-        const nid = `perm-${b.requestId}`;
-        flowNodes.push({
-          id: nid,
-          kind: "permission",
-          title: "权限审批",
-          subtitle: b.resolution ? b.resolution.outcome : "等待确认",
-          status: b.resolution ? "completed" : "pending",
-          detail: JSON.stringify(b, null, 2),
-          x: xCursor,
-          y: yCursor,
-          w: 185,
-          h: 64,
-        });
-        flowEdges.push({ from: prevStepId, to: nid });
-        prevStepId = nid;
-        xCursor += 220;
-      } else if (b.type === "message") {
-        const nid = `msg-${turn.id}-${j}`;
-        flowNodes.push({
-          id: nid,
-          kind: "message",
-          title: "DSH 输出",
-          subtitle: b.text.replace(/\s+/g, " ").slice(0, 38),
-          status: turn.endedAt ? "completed" : "in_progress",
-          detail: b.text,
-          x: xCursor,
-          y: yCursor,
-          w: 230,
-          h: 64,
-        });
-        flowEdges.push({ from: prevStepId, to: nid });
-        prevStepId = nid;
-        xCursor += 265;
-      }
+async function openLocalFileUri(uri: string) {
+  if (!uri) return;
+  try {
+    const res = await app.request(
+      {
+        method: "com.google.antigravity/toggle-aux-pane",
+        params: { tabType: "fileView", uri },
+      },
+      AuxPaneResponseSchema
+    );
+    if (res?.isError) {
+      await navigator.clipboard.writeText(decodeURIComponent(uri.replace(/^file:\/\/\/?/, "")));
+      showToast("已复制文件路径（当前视图不支持侧栏打开）");
     }
-
-    prevTurnAnchor = promptId;
-    yCursor += 102;
+  } catch {
+    try {
+      await navigator.clipboard.writeText(decodeURIComponent(uri.replace(/^file:\/\/\/?/, "")));
+      showToast("已复制文件路径");
+    } catch {
+      showToast("无法打开该本地文件链接");
+    }
   }
 }
 
-function drawFlowCanvas() {
-  const canvas = document.getElementById("flow-canvas") as HTMLCanvasElement | null;
-  if (!canvas) return;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
-
-  const dpr = window.devicePixelRatio || 1;
-  const rect = canvas.getBoundingClientRect();
-  if (rect.width === 0 || rect.height === 0) return;
-
-  if (canvas.width !== Math.round(rect.width * dpr) || canvas.height !== Math.round(rect.height * dpr)) {
-    canvas.width = Math.round(rect.width * dpr);
-    canvas.height = Math.round(rect.height * dpr);
-  }
-
-  const cs = getComputedStyle(document.documentElement);
-  const bg1 = cs.getPropertyValue("--bg-1").trim() || "#0b0d11";
-  const bg2 = cs.getPropertyValue("--bg-2").trim() || "#12161f";
-  const fg1 = cs.getPropertyValue("--fg-1").trim() || "#e8ecf3";
-  const fg2 = cs.getPropertyValue("--fg-2").trim() || "#9aa4b5";
-  const bd1 = cs.getPropertyValue("--bd-1").trim() || "rgba(255, 255, 255, 0.075)";
-  const accent = cs.getPropertyValue("--accent").trim() || "#60a5fa";
-  const ok = cs.getPropertyValue("--ok").trim() || "#34d399";
-  const warn = cs.getPropertyValue("--warn").trim() || "#f59e0b";
-  const err = cs.getPropertyValue("--err").trim() || "#ef4444";
-  const violet = cs.getPropertyValue("--violet").trim() || "#a78bfa";
-
-  ctx.save();
-  ctx.scale(dpr, dpr);
-  ctx.fillStyle = bg1;
-  ctx.fillRect(0, 0, rect.width, rect.height);
-
-  const step = 24 * camZoom;
-  if (step >= 10) {
-    ctx.fillStyle = bd1;
-    ctx.globalAlpha = 0.5;
-    const offX = ((camX % step) + step) % step;
-    const offY = ((camY % step) + step) % step;
-    for (let x = offX; x < rect.width; x += step) {
-      for (let y = offY; y < rect.height; y += step) {
-        ctx.fillRect(x, y, 1.4, 1.4);
-      }
+function locateTurnInStream(turnIndex: number, turnId?: string) {
+  viewMode = "stream";
+  render();
+  requestAnimationFrame(() => {
+    const scroller = document.getElementById("stream-scroll");
+    let target: HTMLElement | null = null;
+    if (turnId) {
+      target = document.querySelector<HTMLElement>(
+        `#stream-scroll .turn-group[data-turn-id="${CSS.escape(turnId)}"]`
+      );
     }
-    ctx.globalAlpha = 1;
-  }
-
-  ctx.translate(camX, camY);
-  ctx.scale(camZoom, camZoom);
-
-  const nodeById = new Map(flowNodes.map((n) => [n.id, n]));
-
-  ctx.lineWidth = 1.6;
-  for (const e of flowEdges) {
-    const a = nodeById.get(e.from);
-    const b = nodeById.get(e.to);
-    if (!a || !b) continue;
-    const sameRow = Math.abs(a.y - b.y) < 10;
-    const sx = sameRow ? a.x + a.w : a.x + a.w / 2;
-    const sy = sameRow ? a.y + a.h / 2 : a.y + a.h;
-    const tx = sameRow ? b.x : b.x + b.w / 2;
-    const ty = sameRow ? b.y + b.h / 2 : b.y;
-
-    ctx.strokeStyle = bd1;
-    ctx.beginPath();
-    ctx.moveTo(sx, sy);
-    if (sameRow) {
-      const mx = (sx + tx) / 2;
-      ctx.bezierCurveTo(mx, sy, mx, ty, tx, ty);
-    } else {
-      const my = (sy + ty) / 2;
-      ctx.bezierCurveTo(sx, my, tx, my, tx, ty);
+    if (!target) {
+      const groups = document.querySelectorAll<HTMLElement>("#stream-scroll .turn-group");
+      target = groups[Math.max(0, Math.min(groups.length - 1, turnIndex))] || null;
     }
-    ctx.stroke();
-
-    ctx.fillStyle = bd1;
-    ctx.beginPath();
-    if (sameRow) {
-      ctx.moveTo(tx, ty);
-      ctx.lineTo(tx - 7, ty - 4);
-      ctx.lineTo(tx - 7, ty + 4);
-    } else {
-      ctx.moveTo(tx, ty);
-      ctx.lineTo(tx - 4, ty - 7);
-      ctx.lineTo(tx + 4, ty - 7);
+    if (target) {
+      target.scrollIntoView({ behavior: "smooth", block: "center" });
+      target.classList.add("turn-locate-flash");
+      window.setTimeout(() => target?.classList.remove("turn-locate-flash"), 1800);
+    } else if (scroller) {
+      scroller.scrollTop = 0;
     }
-    ctx.closePath();
-    ctx.fill();
-  }
-
-  const kindColor = (n: FlowNode) => {
-    if (n.status === "failed") return err;
-    if (n.kind === "session" || n.kind === "prompt") return accent;
-    if (n.kind === "thought") return violet;
-    if (n.kind === "tool" || n.kind === "permission") return warn;
-    return ok;
-  };
-
-  const now = performance.now();
-  let anyPulsing = false;
-
-  for (const n of flowNodes) {
-    const stroke = kindColor(n);
-    const isSelected = n.id === selectedNodeId;
-    const isActive =
-      n.status === "in_progress" || n.status === "running" || n.status === "pending";
-
-    if (isActive) {
-      anyPulsing = true;
-      const pulseAlpha = 0.2 + 0.22 * Math.sin(now / 260);
-      ctx.save();
-      ctx.strokeStyle = stroke;
-      ctx.globalAlpha = pulseAlpha;
-      ctx.lineWidth = 5;
-      roundRect(ctx, n.x - 2, n.y - 2, n.w + 4, n.h + 4, 11);
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    ctx.fillStyle = bg2;
-    roundRect(ctx, n.x, n.y, n.w, n.h, 9);
-    ctx.fill();
-
-    ctx.strokeStyle = isSelected ? fg1 : bd1;
-    ctx.lineWidth = isSelected ? 2 : 1.2;
-    roundRect(ctx, n.x, n.y, n.w, n.h, 9);
-    ctx.stroke();
-
-    ctx.fillStyle = stroke;
-    roundRect(ctx, n.x, n.y, 4, n.h, 2);
-    ctx.fill();
-
-    ctx.fillStyle = fg1;
-    ctx.font = "600 12px -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif";
-    ctx.fillText(truncateCanvasText(n.title, 26), n.x + 14, n.y + 24);
-
-    ctx.fillStyle = fg2;
-    ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillText(truncateCanvasText(n.subtitle, 28), n.x + 14, n.y + 44);
-  }
-
-  ctx.restore();
-
-  if (anyPulsing && viewMode === "canvas") {
-    if (canvasRafId) cancelAnimationFrame(canvasRafId);
-    canvasRafId = requestAnimationFrame(drawFlowCanvas);
-  }
-}
-
-function roundRect(
-  ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  w: number,
-  h: number,
-  r: number
-) {
-  ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.arcTo(x + w, y, x + w, y + h, r);
-  ctx.arcTo(x + w, y + h, x, y + h, r);
-  ctx.arcTo(x, y + h, x, y, r);
-  ctx.arcTo(x, y, x + w, y, r);
-  ctx.closePath();
-}
-
-function truncateCanvasText(s: string, maxChars: number): string {
-  const clean = String(s || "").replace(/\s+/g, " ").trim();
-  return clean.length > maxChars ? `${clean.slice(0, maxChars - 1)}…` : clean;
+  });
 }
 
 function renderCanvasView(session: SessionDetail | null): string {
-  buildFlowGraph(session);
-  const selected = flowNodes.find((n) => n.id === selectedNodeId) || null;
-  return `
-    <div class="canvas-stage">
-      <div class="canvas-toolbar">
-        <button class="btn ghost canvas-tool-btn" id="btn-zoom-in" title="放大">${icon("plus", 14)}</button>
-        <button class="btn ghost canvas-tool-btn" id="btn-zoom-out" title="缩小">${icon("minus", 14)}</button>
-        <button class="btn ghost" id="btn-zoom-reset">重置视图</button>
-      </div>
-      <canvas class="canvas-el" id="flow-canvas"></canvas>
-      ${
-        selected
-          ? `
-        <div class="node-inspector">
-          <div class="inspector-head">
-            <span>${escHtml(selected.title)} <span class="badge kind">${escHtml(selected.kind)}</span></span>
-            <button class="btn ghost" id="btn-close-inspector">${icon("x", 13)}<span>关闭</span></button>
-          </div>
-          <pre class="tool-pre">${escHtml(selected.detail)}</pre>
-        </div>
-      `
-          : ""
-      }
-    </div>
-  `;
+  return getFlowEngine().renderShell(session as FlowSession | null);
 }
-
 function renderLogsView(): string {
   const rpcRows = (state?.rpcLogs || [])
     .slice()
@@ -1828,7 +1538,9 @@ function render() {
   }
 
   if (viewMode === "canvas") {
-    drawFlowCanvas();
+    getFlowEngine().attach(root, session as FlowSession | null);
+  } else {
+    flowEngine?.leaveCanvas();
   }
 }
 
@@ -1878,26 +1590,7 @@ function bindTurnEvents(container: ParentNode) {
       ev.preventDefault();
       const uri = a.dataset.openFile;
       if (!uri) return;
-      try {
-        const res = await app.request(
-          {
-            method: "com.google.antigravity/toggle-aux-pane",
-            params: { tabType: "fileView", uri },
-          },
-          AuxPaneResponseSchema
-        );
-        if (res?.isError) {
-          await navigator.clipboard.writeText(decodeURIComponent(uri.replace(/^file:\/\/\/?/, "")));
-          showToast("已复制文件路径（当前视图不支持侧栏打开）");
-        }
-      } catch {
-        try {
-          await navigator.clipboard.writeText(decodeURIComponent(uri.replace(/^file:\/\/\/?/, "")));
-          showToast("已复制文件路径");
-        } catch {
-          showToast("无法打开该本地文件链接");
-        }
-      }
+      await openLocalFileUri(uri);
     });
   });
 
@@ -2310,66 +2003,6 @@ function bindEvents() {
     }
   });
 
-  const canvas = document.getElementById("flow-canvas") as HTMLCanvasElement | null;
-  if (canvas) {
-    canvas.addEventListener("mousedown", (ev) => {
-      isDragging = true;
-      dragStartX = ev.clientX;
-      dragStartY = ev.clientY;
-      dragOriginX = camX;
-      dragOriginY = camY;
-    });
-    window.onmousemove = (ev) => {
-      if (!isDragging || viewMode !== "canvas") return;
-      camX = dragOriginX + (ev.clientX - dragStartX);
-      camY = dragOriginY + (ev.clientY - dragStartY);
-      drawFlowCanvas();
-    };
-    window.onmouseup = (ev) => {
-      if (!isDragging) return;
-      const moved = Math.hypot(ev.clientX - dragStartX, ev.clientY - dragStartY);
-      isDragging = false;
-      if (moved < 5 && viewMode === "canvas") {
-        const rect = canvas.getBoundingClientRect();
-        const wx = (ev.clientX - rect.left - camX) / camZoom;
-        const wy = (ev.clientY - rect.top - camY) / camZoom;
-        const hit = flowNodes.find(
-          (n) => wx >= n.x && wx <= n.x + n.w && wy >= n.y && wy <= n.y + n.h
-        );
-        selectedNodeId = hit ? hit.id : null;
-        render();
-      }
-    };
-    canvas.addEventListener(
-      "wheel",
-      (ev) => {
-        ev.preventDefault();
-        const factor = ev.deltaY < 0 ? 1.1 : 0.9;
-        camZoom = Math.min(2.2, Math.max(0.45, camZoom * factor));
-        drawFlowCanvas();
-      },
-      { passive: false }
-    );
-  }
-
-  document.getElementById("btn-zoom-in")?.addEventListener("click", () => {
-    camZoom = Math.min(2.2, camZoom * 1.15);
-    drawFlowCanvas();
-  });
-  document.getElementById("btn-zoom-out")?.addEventListener("click", () => {
-    camZoom = Math.max(0.45, camZoom * 0.85);
-    drawFlowCanvas();
-  });
-  document.getElementById("btn-zoom-reset")?.addEventListener("click", () => {
-    camX = 36;
-    camY = 36;
-    camZoom = 1;
-    drawFlowCanvas();
-  });
-  document.getElementById("btn-close-inspector")?.addEventListener("click", () => {
-    selectedNodeId = null;
-    render();
-  });
 }
 
 function getTurnMessageText(turnId: string): string {
@@ -2416,7 +2049,7 @@ function applyThemeContext(ctx: ReturnType<App["getHostContext"]>) {
     applyHostStyleVariables(ctx.styles.variables);
   }
   if (viewMode === "canvas") {
-    drawFlowCanvas();
+    flowEngine?.refreshTheme();
   }
 }
 
@@ -2437,7 +2070,7 @@ app.onhostcontextchanged = (ctx) => {
 };
 
 window.addEventListener("resize", () => {
-  if (viewMode === "canvas") drawFlowCanvas();
+  if (viewMode === "canvas") flowEngine?.handleResize();
 });
 
 window.addEventListener("pointerup", () => {

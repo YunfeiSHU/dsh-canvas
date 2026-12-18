@@ -18,11 +18,15 @@
 
 ![DS Harness Canvas 主工作台效果](docs/images/canvas-workbench.png)
 
-### 2. 节点画布视图（Node Flow Canvas）
+### 2. 节点画布视图（Node Flow Canvas v2）
 
-一键切换到「节点画布」，以可视化拓扑方式查看每轮指令、思考链路及文件读写/命令执行节点与状态：
+一键切换到「节点画布」，彻底告别纯线性长条：默认按 **2D 阶段拓扑（Phase DAG）+ Turn 泳道子图** 展示（`指令输入` → `推理规划 / 代码探索` 并行扇出 → `代码变更 / 命令验证` 汇聚分支 → `交付输出`），支持聚簇节点纵向展开、悬停血缘高亮、右下角可拖拽 **交互式 Minimap**（自动避让右侧面板），以及右侧悬浮 **结构化 Inspector**（终端命令框、可点击文件 Pill、输出预览与「定位到对话」跳转）：
 
-![DS Harness Canvas 节点画布视图](docs/images/canvas-flow.png)
+![DS Harness Canvas 节点画布 — 阶段拓扑与结构化 Inspector](docs/images/canvas-flow.png)
+
+也可一键切换至 **「时序网格（Wrapped Serpentine）」** 模式，自动折叠连续读取爆发（如 `读取 × 4`）并每行 4 节点蛇形折行，配合顶部 `全部` / `写改/验证` / `仅失败` 过滤胶囊快速定位瓶颈：
+
+![DS Harness Canvas 节点画布 — 时序网格视图](docs/images/canvas-flow-timeline.png)
 
 ### 3. UI 视觉升级前后对比
 
@@ -141,6 +145,7 @@ dsh-canvas/
 │   └── state-store.mjs           # 纯 FS Git 工作区分类与会话追踪存储
 ├── ui/
 │   ├── app.ts                    # Canvas 交互主程序（对话 / 节点画布 / ACP 日志）
+│   ├── flow-canvas.ts            # 2D 阶段拓扑 DAG / 蛇形时序网格 / Minimap / Inspector 引擎
 │   ├── icons.ts                  # 统一 1.5px 细线内联 SVG 图标库
 │   ├── markdown.ts               # GFM 表格、代码块与本地文件 Pill 渲染
 │   └── styles.css                # Precision Dark / Light 双主题样式系统
