@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "dsh_acp": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/server/index.mjs"],
+      "env": {
+        "DSH_CANVAS_DATA_DIR": "${PLUGIN_DATA}"
+      }
+    }
+  }
+}

@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="dsh-bg" x1="16" y1="12" x2="112" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#171c28"/>
+      <stop offset="100%" stop-color="#0d1017"/>
+    </linearGradient>
+    <linearGradient id="dsh-border" x1="16" y1="12" x2="112" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3b475e"/>
+      <stop offset="100%" stop-color="#222a3a"/>
+    </linearGradient>
+  </defs>
+  <rect x="10" y="10" width="108" height="108" rx="26" fill="url(#dsh-bg)" stroke="url(#dsh-border)" stroke-width="4"/>
+  <!-- Outer geometric diamond matching ui/icons.ts emblem -->
+  <path d="M64 23 L105 64 L64 105 L23 64 Z" stroke="#e8ecf3" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Cardinal ticks -->
+  <path d="M64 23 V38 M105 64 H90 M64 105 V90 M23 64 H38" stroke="#e8ecf3" stroke-width="6.5" stroke-linecap="round"/>
+  <!-- Inner cobalt core diamond -->
+  <path d="M64 44 L84 64 L64 84 L44 64 Z" fill="#3b82f6" fill-opacity="0.22" stroke="#60a5fa" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

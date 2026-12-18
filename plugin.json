@@ -1,0 +1,12 @@
+{
+  "name": "dsh-canvas",
+  "displayName": "DS Harness Canvas",
+  "version": "0.1.0",
+  "description": "Built-in Antigravity Agent Canvas (MCP App) connected directly to local DeepSeek Harness (dsh) over ACP stdio.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 DS Harness Canvas",
+    "用 DS Harness Canvas 在当前工作区新建一个本地 ACP 会话",
+    "通过 DS Harness Canvas 检查本地 dsh ACP 状态和可用模型"
+  ]
+}
