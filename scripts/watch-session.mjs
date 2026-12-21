@@ -6,11 +6,12 @@
  *   node "<plugin>/scripts/watch-session.mjs" --session <sessionId> --max-wait 360
  *
  * Uses ~0% CPU and 0 LLM tokens while waiting, and exits IMMEDIATELY on:
- *   - completed            (turn finished; prints compact finalMessage + usage)
+ *   - completed            (turn finished; prints compact finalMessage + usage + E2E evidence digest)
  *   - blocked_operation    (high-risk command rejected by MCP circuit breaker)
+ *   - e2e_violation        (E2E bypass/cheat attempt such as playwright-cli route or -SkipMockScan)
  *   - repeated_failure     (>= 2 new failed tool calls in this turn)
  *   - awaiting_permission  (manual approval pending if auto-approve was turned off)
- *   - stalled              (no tool/thought/message progress for --stall-sec)
+ *   - stalled              (no tool/thought/message progress for --stall-sec, or hung E2E command for --e2e-hang-sec)
  *   - error                (turn error or ACP disconnect)
  *   - max_wait_reached     (clean heartbeat after --max-wait seconds)
  */
@@ -19,12 +20,20 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+const E2E_TOOL_RE = /\b(playwright|playwright-cli|verify-e2e(?:\.ps1)?)\b/i;
+const E2E_VIOLATION_RULES = [
+  { rule: "playwright_network_mock", re: /\bplaywright-cli\s+route\b/i },
+  { rule: "skip_mock_scan_flag", re: /(?:^|\s)(?:-SkipMockScan|--skip-mock-scan)\b/i },
+];
+
 function parseArgs(argv) {
   const out = {
     session: "",
     dataDir: "",
+    cwd: "",
     maxWait: 360,
     stallSec: 150,
+    e2eHangSec: 120,
     ctxWarn: 250000,
     turnId: "",
   };
@@ -37,11 +46,17 @@ function parseArgs(argv) {
     } else if (a === "--data-dir" && next) {
       out.dataDir = next;
       i += 1;
+    } else if (a === "--cwd" && next) {
+      out.cwd = next;
+      i += 1;
     } else if (a === "--max-wait" && next) {
       out.maxWait = Math.max(10, Math.min(1800, Number(next) || 360));
       i += 1;
     } else if (a === "--stall-sec" && next) {
       out.stallSec = Math.max(30, Math.min(900, Number(next) || 150));
+      i += 1;
+    } else if (a === "--e2e-hang-sec" && next) {
+      out.e2eHangSec = Math.max(20, Math.min(600, Number(next) || 120));
       i += 1;
     } else if (a === "--ctx-warn" && next) {
       out.ctxWarn = Math.max(50000, Number(next) || 250000);
@@ -73,15 +88,54 @@ function resolveStatusFile(sessionId, explicitDataDir) {
 function readJsonSafe(filePath) {
   try {
     if (!fs.existsSync(filePath)) return null;
-    return JSON.parse(fs.readFileSync(filePath, "utf8"));
+    const raw = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
+    return JSON.parse(raw);
   } catch {
     return null;
   }
 }
 
+function loadRecentE2eEvidence(workDir, sinceMs) {
+  if (!workDir) return null;
+  try {
+    const latestPtr = path.join(workDir, ".tmp", "verify-e2e-latest.txt");
+    if (!fs.existsSync(latestPtr)) return null;
+    const evidenceDir = fs.readFileSync(latestPtr, "utf8").replace(/^\uFEFF/, "").trim();
+    if (!evidenceDir) return null;
+    const evidenceFile = path.join(evidenceDir, "evidence.json");
+    if (!fs.existsSync(evidenceFile)) return null;
+    const stat = fs.statSync(evidenceFile);
+    // Only attach evidence produced during this watch window (or within 10 min before watch start)
+    if (stat.mtimeMs < sinceMs - 10 * 60 * 1000) return null;
+    const data = readJsonSafe(evidenceFile);
+    if (!data || typeof data !== "object") return null;
+    return {
+      ...data,
+      _freshInWatch: stat.mtimeMs >= sinceMs - 5000,
+      _file: evidenceFile,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function detectE2eViolations(tools) {
+  const hits = [];
+  for (const t of tools) {
+    const title = String(t?.title || "");
+    if (!title) continue;
+    for (const r of E2E_VIOLATION_RULES) {
+      if (r.re.test(title)) {
+        hits.push({ rule: r.rule, title });
+      }
+    }
+  }
+  return hits;
+}
+
 const args = parseArgs(process.argv);
 if (!args.session) {
-  console.error("Usage: node watch-session.mjs --session <sessionId> [--max-wait 360] [--stall-sec 150]");
+  console.error("Usage: node watch-session.mjs --session <sessionId> [--cwd <dir>] [--max-wait 360] [--stall-sec 150] [--e2e-hang-sec 120]");
   process.exit(2);
 }
 
@@ -94,11 +148,50 @@ let lastProgressAt = Date.now();
 let lastProgressSig = "";
 let initialFailedCount = null;
 let initialBlockedCount = null;
+let initialViolationCount = null;
 let finished = false;
 let watcher = null;
 let intervalId = null;
 
-function formatSummary(event, snap) {
+function formatE2eEvidenceLines(ev) {
+  if (!ev) return [];
+  const lines = [];
+  const s = ev.summary || {};
+  const c = ev.counts || {};
+  const pw = ev.playwright || null;
+  const freshTag = ev._freshInWatch ? "fresh" : "recent";
+  lines.push(
+    `E2E Evidence (${freshTag}): Result=${ev.result || "UNKNOWN"} | RunId=${ev.runId || "?"} | HEAD=${ev.gitHead || "N/A"} | WorkspaceHash=${ev.workspaceHash || "N/A"} | DirtyFiles=${ev.dirtyFilesCount ?? "?"}`
+  );
+  if (pw) {
+    lines.push(
+      `  Playwright: ${pw.passed ?? 0}/${pw.total ?? 0} passed, ${pw.failed ?? 0} failed, ${pw.skipped ?? 0} skipped${pw.flaky ? `, ${pw.flaky} flaky` : ""}`
+    );
+  }
+  lines.push(
+    `  Checks: Health=${s.HealthStatus || "SKIPPED"} | Test=${s.TestStatus || "SKIPPED"} | Browser=${s.BrowserStatus || "SKIPPED"} | Mock=${c.mockWarnings ?? 0} | SkipPat=${c.skipPatterns ?? 0} | AntiPat=${c.antiPatterns ?? 0} | GateModified=${ev.gateScriptModified ? "YES" : "NO"}`
+  );
+  const warnings = [];
+  if (ev.gateScriptModified) warnings.push("verify-e2e.ps1 modified");
+  if ((c.mockWarnings || 0) > 0) warnings.push(`${c.mockWarnings} mock diff hit(s)`);
+  if ((c.skipPatterns || 0) > 0) warnings.push(`${c.skipPatterns} skipped/focused test hit(s)`);
+  if (pw && pw.total === 0) warnings.push("0 Playwright tests executed");
+  if (warnings.length > 0) {
+    lines.push(`  [E2E_WARNING]: ${warnings.join("; ")}`);
+  }
+  if (ev.artifacts?.summaryFile) {
+    lines.push(`  Summary: ${ev.artifacts.summaryFile}`);
+  }
+  if (ev.artifacts?.screenshots?.length) {
+    lines.push(`  Screenshots: ${ev.artifacts.screenshots.slice(0, 3).join("; ")}`);
+  }
+  if (ev.artifacts?.traces?.length) {
+    lines.push(`  Traces: ${ev.artifacts.traces.slice(0, 2).join("; ")}`);
+  }
+  return lines;
+}
+
+function formatSummary(event, snap, extra = {}) {
   const elapsedWatchSec = Math.round((Date.now() - startedWatchAt) / 1000);
   const turn = snap?.latestTurn || null;
   const prog = snap?.progress || {};
@@ -121,6 +214,14 @@ function formatSummary(event, snap) {
       lines.push(
         `Context: ${Math.round(usage.used / 1000)}k / ${Math.round(usage.size / 1000)}k${overBudget ? ` [OVER_${Math.round(args.ctxWarn / 1000)}K_BUDGET — DO NOT REUSE THIS SESSION FOR NEXT BIG TASK]` : ""}`
       );
+    }
+    if (extra.e2eViolations?.length) {
+      lines.push(
+        `E2E policy violations detected:\n${extra.e2eViolations.map((v) => `  - [${v.rule}] ${v.title}`).join("\n")}`
+      );
+    }
+    if (extra.hungE2eTool) {
+      lines.push(`Hung E2E tool (>${args.e2eHangSec}s without progress): ${extra.hungE2eTool}`);
     }
     if (snap.blockedOperations?.length) {
       lines.push(
@@ -145,6 +246,13 @@ function formatSummary(event, snap) {
     if (turn?.error) {
       lines.push(`Error: ${turn.error}`);
     }
+
+    const workDir = args.cwd || snap.cwd || "";
+    const e2eEvidence = loadRecentE2eEvidence(workDir, startedWatchAt);
+    if (e2eEvidence) {
+      lines.push(...formatE2eEvidenceLines(e2eEvidence));
+    }
+
     if (event === "completed" && snap.finalMessage) {
       lines.push(`\nFinal report from DS Harness:\n${snap.finalMessage}`);
     }
@@ -154,12 +262,12 @@ function formatSummary(event, snap) {
   return lines.join("\n");
 }
 
-function exitWith(event, snap) {
+function exitWith(event, snap, extra = {}) {
   if (finished) return;
   finished = true;
   try { watcher?.close(); } catch {}
   if (intervalId) clearInterval(intervalId);
-  console.log(formatSummary(event, snap));
+  console.log(formatSummary(event, snap, extra));
   process.exit(0);
 }
 
@@ -174,8 +282,15 @@ function evaluate() {
     const failedCount = prog.failedToolCalls || 0;
     const blockedCount = snap.blockedOperations?.length || 0;
 
+    const inspectTools = [
+      ...(Array.isArray(prog.recentTools) ? prog.recentTools : []),
+      ...(prog.runningToolCall ? [prog.runningToolCall] : []),
+    ];
+    const e2eViolations = detectE2eViolations(inspectTools);
+
     if (initialFailedCount === null) initialFailedCount = failedCount;
     if (initialBlockedCount === null) initialBlockedCount = blockedCount;
+    if (initialViolationCount === null) initialViolationCount = e2eViolations.length;
 
     const progressSig = `${turn?.turnId || ""}|${prog.toolCallCount || 0}|${prog.completedToolCalls || 0}|${prog.thoughtCount || 0}|${prog.messageChars || 0}|${snap.status}`;
     if (progressSig !== lastProgressSig) {
@@ -199,23 +314,34 @@ function evaluate() {
       return exitWith("blocked_operation", snap);
     }
 
-    // 4. Manual permission needed (when auto-approve is disabled)
+    // 4. E2E anti-cheat / gate bypass detected
+    if (e2eViolations.length > initialViolationCount) {
+      return exitWith("e2e_violation", snap, { e2eViolations });
+    }
+
+    // 5. Manual permission needed (when auto-approve is disabled)
     if (snap.status === "awaiting_permission" || (snap.pendingPermissions?.length || 0) > 0) {
       return exitWith("awaiting_permission", snap);
     }
 
-    // 5. Repeated tool failure (>= 2 new failed tools while running)
+    // 6. Repeated tool failure (>= 2 new failed tools while running)
     if (snap.status === "running" && failedCount >= initialFailedCount + 2) {
       return exitWith("repeated_failure", snap);
     }
 
-    // 6. Stalled with zero observable progress
-    if (snap.status === "running" && (now - lastProgressAt) / 1000 >= args.stallSec) {
+    // 7. Hung Playwright/E2E command or general stall
+    const idleSec = (now - lastProgressAt) / 1000;
+    const runningTitle = String(prog.runningToolCall?.title || "");
+    const isE2eRunning = Boolean(runningTitle && E2E_TOOL_RE.test(runningTitle));
+    if (snap.status === "running" && isE2eRunning && idleSec >= args.e2eHangSec) {
+      return exitWith("stalled", snap, { hungE2eTool: runningTitle });
+    }
+    if (snap.status === "running" && idleSec >= args.stallSec) {
       return exitWith("stalled", snap);
     }
   }
 
-  // 7. Max wait safety heartbeat
+  // 8. Max wait safety heartbeat
   if ((now - startedWatchAt) / 1000 >= args.maxWait) {
     return exitWith("max_wait_reached", snap);
   }
